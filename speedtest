@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+# @zunder.name Speedtest
+# @zunder.prefix speedtest
+# @zunder.help speedtest — Ookla speed test: the meter view, Enter on Run Speedtest starts a test
+# @zunder.help speedtest list — the detailed list: ISP, server, ping, download, upload, call and streaming quality, result link
+# @zunder.help speedtest run — start a test (or run it again)
+# Speedtest: the Raycast "Speedtest" extension (tonka3000) on zunder: official Ookla CLI, live meter, detailed list.
+import json, os, shlex, subprocess, sys, syslog, tempfile, time, traceback
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), "speedtest.d"))
+import core as C
+import charts as H
+
+SELF = C.SELF
+WL_TIMEOUT = 10
+ISSUE = "Image preview unavailable"
+KEYWORDS = (("meter", "Meter View", "gauge, stepper and live bandwidth"), ("list", "Detailed List", "ISP, server, ping, download, upload, quality, result"),
+            ("run", "Run Speedtest", "start a test"))
+G_METER, G_ISP, G_SERVER, G_PING, G_DOWN, G_UP = "\U000f04c5", "\U000f01e7", "\U000f048b", "\U000f04b1", "\U000f01da", "\U000f0552"
+G_PHONE, G_VIDEO, G_STREAM, G_LINK, G_OFF, G_ERR, G_LOCK = "\U000f03f2", "\U000f0567", "\U000f040c", "\U000f0337", "\U000f073a", "\U000f0028", "\U000f0565"
+CONSENT_TEXT = ("Speedtest runs the official Ookla speedtest CLI on your connection.\n\nEach test publishes a result link on speedtest.net.\n\n"
+                "Pressing Enter asks you to confirm and accepts:\n  Terms of use: {}\n  EULA: {}\n  GDPR DPA: {}\n\nNothing is downloaded or run before you accept.")
+CONSENT_DIALOG = ("Accept the Ookla Terms of Use, EULA and GDPR DPA?%0A%0ATerms of use: {}%0AEULA: {}%0AGDPR DPA: {}%0A%0A"
+                  "Each test publishes a result link on speedtest.net.")
+
+
+# ═══ rows
+def R(title, sub="", action=None, hint="", glyph=G_METER, actions=(), image=None, preview=None, icon=None):
+    row = {"title": C.mark(C.clean_text(title, 300)), "subtitle": C.mark(sub), "hint": C.mark(hint), "glyph": glyph,
+           "action": action or {"fill": "speedtest "}, "actions": list(actions)}
+    if image: row["image"] = str(image)
+    if preview is not None: row["preview"] = C.mark(preview)
+    if icon: row["icon"] = str(icon)
+    return row
+def me(verb, arg): return f"{shlex.quote(SELF)} {verb} {shlex.quote(arg)}"
+def reopen(token): return f"; {shlex.quote(C.zunder())} show {shlex.quote(C.QUERIES[token])}"
+def verb_act(title, verb, arg, token=None): return {"title": title, "run": me(verb, arg) + reopen(token or arg)}
+def detail(make_svg, items):
+    try: return {"image": H.render_png(make_svg(), 2 * H.W)}
+    except (C.Err, OSError) as e: return {"preview": f"{ISSUE}: {e}\n\n{C.text_table(items)}"}
+def ring(t, progress, color):
+    if progress is None or progress >= 1: return None, ""
+    try: return H.render_png(H.ring_svg(t, progress, color), 64), ""
+    except (C.Err, OSError) as e: return None, f"icon unavailable: {e}"
+
+def idle_actions(view, token):
+    other = "list" if view == "meter" else "meter"
+    return [verb_act("Show Detailed List" if view == "meter" else "Show Meter", "--view", other), verb_act("Clear CLI Cache", "--clear-cache", token)]
+def row_actions(d, view, token, running, section):
+    url, other = d["result"]["result"].get("url"), "list" if view == "meter" else "meter"
+    acts = [verb_act("Show Detailed List" if view == "meter" else "Show Meter", "--view", other)]
+    if url: acts.append({"title": "Open Results in Browser", "open": url})
+    if not running: acts.append(verb_act("Run Again", "--restart", token))
+    acts += [{"title": "Copy Summary", "copy": C.summary(d["result"])}, {"title": "Copy Section", "copy": json.dumps(section)},
+             verb_act("Copy Meter Image", "--copy-image", token), verb_act("Save Meter Image to Downloads", "--save-image", token)]
+    if not running: acts.append(verb_act("Clear CLI Cache", "--clear-cache", token))
+    return acts
+def result_row(ctx, title, section, hint="", sub="", glyph=G_METER, is_link=False, **extra):
+    d = ctx["data"]
+    acts = row_actions(d, ctx["view"], ctx["token"], ctx["running"], section)
+    url = d["result"]["result"].get("url")
+    action = {"open": url} if is_link and url else {"run": acts[0]["run"]}
+    return R(title, sub, action, hint, glyph, acts, **extra)
+
+def quality_hint(d, activity):
+    r = d["result"]
+    qs = C.qualities(r["download"].get("bandwidth"), r["upload"].get("bandwidth"), activity)
+    has_speeds = bool(r["download"].get("bandwidth") and r["upload"].get("bandwidth"))
+    if d["loading"] or not has_speeds: return "?", qs
+    return " ".join(qs) or "Not enough bandwidth", qs
+def quality_glyph(title, d, qs):
+    base = {"Voice Call": G_PHONE, "Video Call": G_VIDEO, "Streaming": G_STREAM}[title]
+    return G_OFF if not qs and not d["loading"] and d["result"]["download"].get("bandwidth") else base
+def quality_rows(ctx, extra):
+    d, r = ctx["data"], ctx["data"]["result"]
+    rows = []
+    for title, activity in C.ACTIVITIES.items():
+        hint, qs = quality_hint(d, activity)
+        shown = extra if extra is not None else {"preview": C.text_table(C.flat_metadata({"download": r["download"], "upload": r["upload"]}))}
+        rows.append(result_row(ctx, title, r, hint, glyph=quality_glyph(title, d, qs), **shown))
+    return rows
+def speed_row(ctx, t, label):
+    d, key = ctx["data"], label.lower()
+    speed, progress = d["result"][key], d["progress"][key]
+    icon, note = ring(t, progress, t[key])
+    sub = " · ".join(x for x in (C.percent_str(progress) or "", note) if x)
+    return result_row(ctx, label, speed, C.speed_str(speed.get("bandwidth")), sub, G_DOWN if key == "download" else G_UP,
+                      icon=icon, **detail(lambda: H.speed_svg(t, label, d), C.flat_metadata(speed)))
+
+def list_rows(ctx, t):
+    d = ctx["data"]
+    r, loading = d["result"], d["loading"]
+    url = r["result"].get("url")
+    icon, note = ring(t, d["progress"]["ping"], t["ping"])
+    rows = [result_row(ctx, "ISP", r["interface"], r["isp"] or "?", glyph=G_ISP, preview=C.text_table(C.flat_metadata(r["interface"]))),
+            result_row(ctx, "Server", r["server"], r["server"].get("name") or "?", glyph=G_SERVER, preview=C.text_table(C.flat_metadata(r["server"]))),
+            result_row(ctx, "Ping", r["ping"], C.ping_str(r["ping"].get("latency")), note, G_PING, icon=icon,
+                       **detail(lambda: H.ping_svg(t, r), C.flat_metadata(r["ping"]))),
+            speed_row(ctx, t, "Download"), speed_row(ctx, t, "Upload")]
+    rows += quality_rows(ctx, None)
+    rows.append(result_row(ctx, "Result Link", r, "?" if loading else url or "?", glyph=G_LINK, is_link=True,
+                           preview=C.text_table(C.flat_metadata(C.reorder(r)))))
+    return rows
+def dashboard_text(d): return f"Status: {C.status_label(d['phase'], d['progress'])}\n\n{C.text_table(C.flat_metadata(C.reorder(d['result'])))}"
+def meter_rows(ctx, t):
+    d = ctx["data"]
+    r, loading = d["result"], d["loading"]
+    hero = detail(lambda: H.dashboard_svg(t, d), [])
+    if "preview" in hero: hero = {"preview": hero["preview"].rstrip() + "\n" + dashboard_text(d)}
+    url = r["result"].get("url")
+    extras = [(r["isp"] or "?", "ISP", r["interface"], G_ISP), (r["server"].get("name") or "?", "Server", r["server"], G_SERVER),
+              (C.ping_str(r["ping"].get("latency")), "Ping", r["ping"], G_PING), (C.speed_str(r["download"].get("bandwidth")), "Download", r["download"], G_DOWN),
+              (C.speed_str(r["upload"].get("bandwidth")), "Upload", r["upload"], G_UP)]
+    rows = [result_row(ctx, "Speedtest", r, hint=C.status_label(d["phase"], d["progress"]), **hero)] + quality_rows(ctx, hero)
+    rows += [result_row(ctx, title, section, hint, glyph=glyph, **hero) for hint, title, section, glyph in extras]
+    rows.append(result_row(ctx, "Result", r, "?" if loading else url or "?", glyph=G_LINK, is_link=True, **hero))
+    return rows
+
+def error_row(d, token):
+    return R(d["error"], "Speedtest failed · Enter copies the message", {"copy": d["error"]}, "Copy", G_ERR,
+             [verb_act("Run Again", "--restart", token), verb_act("Clear CLI Cache", "--clear-cache", token)])
+def run_row(data, snap, token):
+    if snap["running"]: return R("Speedtest running", "Enter shows the live view", {"fill": "speedtest "}, C.status_label(data["phase"], data["progress"]))
+    hint = "never run" if data is None else f"last test {C.ago(data['when'], time.time())}"
+    return R("Run Speedtest", "Ookla speedtest · each test publishes a result link on speedtest.net",
+             {"run": me("--run", token) + reopen(token)}, hint, G_METER, idle_actions(snap["view"], token))
+def consent_row():
+    return R("Accept Ookla Terms, EULA and GDPR", "needed once before the CLI is downloaded", {"run": me("--accept", "default") + reopen("default")}, "first run", G_LOCK,
+             [{"title": title, "open": url} for title, url in C.TERMS], preview=CONSENT_TEXT.format(*(url for _, url in C.TERMS)))
+def install_row(snap):
+    why = snap["cli_why"]
+    sub = f"Ookla speedtest {C.CLI_VERSION} · about 1.1 MB, https download, sha256 pinned" + ("" if why == "missing" else f" · {why}")
+    return R("Install the Speedtest CLI", sub, {"run": me("--install", "default") + reopen("default")}, "first run", G_DOWN)
+def command_rows(word):
+    rows = [R(title, sub, {"fill": f"speedtest {k} "}, k) for k, title, sub in KEYWORDS if len(word.split()) == 1 and k.startswith(word)]
+    return rows or [R(f'No speedtest command matches "{word}"', "meter, list or run", {"fill": "speedtest "})]
+
+def main_rows(q, snap):
+    words = q.lower().split()
+    keyword = words[0] if len(words) == 1 and words[0] in ("meter", "list", "run") else None
+    if words and keyword is None: return command_rows(q.lower().strip())
+    data = C.view_data(snap)
+    token = keyword if keyword in C.VIEWS else "default"
+    if keyword == "run": return [run_row(data, snap, "default")]
+    view = keyword or snap["view"]
+    head = [] if snap["running"] else [run_row(data, {**snap, "view": view}, token)]
+    if data and data["error"]: return [error_row(data, token)] + head
+    if data is None: return head
+    ctx = {"data": data, "view": view, "token": token, "running": snap["running"]}
+    t = H.palette()
+    return head + (meter_rows(ctx, t) if view == "meter" else list_rows(ctx, t))
+def build(q):
+    snap = C.snapshot()
+    rows = [R(f"speedtest: {e}", "fix the file, then try again") for e in snap["errors"]]
+    if snap["fatal"]: return rows
+    if not snap["consent"]: return rows + [consent_row()]
+    if not snap["installed"]: return rows + [install_row(snap)]
+    return rows + main_rows(q, snap)
+def show(q):
+    try: rows = build(q)
+    except C.Err as e: rows = [R(f"speedtest: {e}", "Enter goes back")]
+    except Exception as e:
+        syslog.syslog(traceback.format_exc()[:2000])
+        rows = [R(f"speedtest: {type(e).__name__}: {e}", "unexpected, Enter goes back")]
+    for r in rows: print(json.dumps(r))
+
+
+# ═══ verbs
+def do_accept(token):
+    if not C.confirm(CONSENT_DIALOG.format(*(url for _, url in C.TERMS))):
+        return C.notify("Ookla terms not accepted: nothing installed")
+    C.write_consent()
+    C.notify("Ookla terms accepted")
+    C.notify(C.install_cli())
+def do_install(token): C.notify(C.install_cli())
+def do_run(token): C.start_run(token)
+def do_restart(token): C.restart(token)
+def do_view(view):
+    C.set_view(view)
+def refuse_if_running():
+    if C.lock_held(): raise C.Err("cannot clear the CLI while a speedtest is running")
+def do_clear_cache(token):
+    refuse_if_running()
+    if not C.confirm("Remove the downloaded Speedtest CLI?"): return
+    refuse_if_running()
+    C.clear_cli()
+    C.notify("Speedtest CLI cache cleared: the install row downloads it again")
+def meter_png():
+    snap = C.snapshot()
+    if snap["fatal"]: raise C.Err(snap["errors"][0])
+    data = C.view_data(snap)
+    if data is None: raise C.Err("no speedtest result to export yet: run a test first")
+    return H.render_png(H.export_svg(H.palette(), data), 2 * H.EXPORT_W)
+def copy_png(png):
+    with tempfile.TemporaryFile() as err:
+        try: out = subprocess.run(["wl-copy", "-t", "image/png"], input=Path(png).read_bytes(), stdout=subprocess.DEVNULL, stderr=err, timeout=WL_TIMEOUT)
+        except OSError: raise C.Err("wl-copy is not available (package wl-clipboard)") from None
+        except subprocess.TimeoutExpired: raise C.Err("wl-copy timed out") from None
+        err.seek(0)
+        if out.returncode: raise C.Err(f"wl-copy failed: {err.read(200).decode('utf-8', 'replace').strip()}")
+def save_png(png):
+    folder = C.downloads_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    data = Path(png).read_bytes()
+    for n in range(1, 100):
+        target = folder / f"speedtest-{C.stamp()}{'' if n == 1 else f'-{n}'}.png"
+        try: fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError: continue
+        try:
+            with os.fdopen(fd, "wb") as f: f.write(data)
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
+        return target
+    raise C.Err("too many files with this name in Downloads")
+def do_copy_image(token):
+    copy_png(meter_png())
+    C.notify("Meter image copied")
+def do_save_image(token): C.notify(f"Saved {save_png(meter_png()).name} to Downloads")
+
+VERBS = {"--accept": do_accept, "--install": do_install, "--run": do_run, "--restart": do_restart, "--view": do_view,
+         "--clear-cache": do_clear_cache, "--copy-image": do_copy_image, "--save-image": do_save_image}
+def check(verb, args):
+    allowed = C.VIEWS if verb == "--view" else C.TOKENS
+    return verb in VERBS and len(args) == 1 and args[0] in allowed
+def act(argv):
+    verb, args = argv[0], argv[1:]
+    if not check(verb, args): return C.notify("speedtest: bad action")
+    try: VERBS[verb](args[0])
+    except C.Err as e: C.notify(f"speedtest: {e}")
+    except Exception as e:
+        syslog.syslog(traceback.format_exc()[:2000])
+        C.notify(f"speedtest: {type(e).__name__}: {e}")
+def main(a):
+    if a == ["--selftest"]:
+        if not sys.stdout.isatty(): sys.exit("speedtest: --selftest needs a terminal")
+        import selftest
+        selftest.run(sys.modules[__name__])
+    elif len(a) == 2 and a[0] == "--runner":
+        try: C.run_runner(a[1])
+        except C.Err as e: sys.exit(f"speedtest: {e}")
+    elif len(a) == 2 and a[0] in VERBS: act(a)
+    else: show(a[0] if a else "")
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
